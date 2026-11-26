@@ -339,6 +339,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        # 兼容三种 GDN 权重布局
+
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
             # 投影出 q/k/v
