@@ -379,7 +379,7 @@ class QKNormRopeFusionPass(VllmInductorPass):
     def __call__(self, graph: torch.fx.Graph):
         self.begin()
         self.matched_count = self.pattern_match_passes.apply(graph)
-        logger.debug("Fused %s QKNorm and Rope patterns", self.matched_count)
+        logger.debug("Fused %s self.input_layernorm = RMSNorm and Rope patterns", self.matched_count)
         logger.debug("Patterns registered for replacement:")
         pattern_idx = 0
         for pattern_entry in self.pattern_match_passes.patterns.values():

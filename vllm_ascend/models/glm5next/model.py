@@ -348,6 +348,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 swiglu_limit=config.swiglu_limit,
             )
+        
+        # Ascend RMSNorm
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Cached for the hot forward path (isinstance per layer per step).
         self._mlp_is_moe = isinstance(self.mlp, Glm5NextMoE)
@@ -397,6 +399,8 @@ class Glm5NextDecoderLayer(nn.Module):
         torch.Tensor | None,
     ]:
         # 70B or MTP layers: KDA + MoE without HC.
+        # 70B 模型 和 MTP 投机解码草稿层
+        # 走经典 pre-norm transformer 结构
         if not self.mhc or self.is_mtp_layer:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -419,11 +423,20 @@ class Glm5NextDecoderLayer(nn.Module):
         # mHC start. `post`/`comb` carry the previous layer's deferred
         # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
         # HcPre kernels before attention. Layer 0 has no incoming state.
+        # mHC 层
+        # 把残差从 1 路扩成 n = config.hc_mult 路
         x = hidden_states
+        
+        # post/comb 是上一层"延迟"传递过来的 hc_post 输入状态。
         if post is None:
+            # 表示没有上一层传来的状态
             if self.layer_idx == 0:
+                # 把 [s, hidden] 复制成 [s, n*hidden]
                 x = hc_expand(x, self.n)
             residual = x
+            
+            # n 条残差流按可学习系数加权压成 1 条
+            # 做 norm
             post, comb, x = self.hc_pre(
                 x,
                 self.hc_attn_fn,
@@ -433,6 +446,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 norm_eps=self.input_layernorm.variance_epsilon,
             )
         else:
+            # hc_post + hc_pre
+            # 分回 n 条流 → 再混合成 1 条 → norm
             residual, post, comb, x = self.hc_post_pre(
                 x,
                 residual,
@@ -496,6 +511,7 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        # 调一个融合 NPU 算子
         layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
             x,
             hc_fn,
@@ -509,6 +525,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # HcPre uses 2 * sigmoid for post mixing; retain the model's scale.
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
+        # 对 layer_input 做 RMSNorm
         if norm_weight is not None:
             layer_input = torch_npu.npu_rms_norm(layer_input, norm_weight, epsilon=norm_eps)[0]
         return post_mix.unsqueeze(-1), res_mix, layer_input
