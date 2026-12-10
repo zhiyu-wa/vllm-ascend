@@ -72,18 +72,24 @@ class SleepWakeupManager:
 
 class AclGraphSleepWakeupManager:
     def __init__(self, vllm_config: VllmConfig, model_runner_getter: Callable[[], Any]):
+        # 保存配置
         self.vllm_config = vllm_config
+        # 惰性回调而不是直接引用
         self._model_runner_getter = model_runner_getter
 
     @staticmethod
     def clear_attention_workspaces(params) -> None:
+        # params 是 acl_graph 模块里的全局 GraphParams dataclass
         if params is None:
             return
+        # workspaces，存每个 capture size 的 attention 工作区显存。
         for num_tokens in params.workspaces:
+            # 每个 value 置 None 释放显存，但保留 key
             params.workspaces[num_tokens] = None
 
     @classmethod
     def clear_all_attention_workspaces(cls) -> None:
+        # 对三组全局参数分别清理：主模型图、投机解码 draft 模型图、draft prefill 图
         cls.clear_attention_workspaces(acl_graph._graph_params)
         cls.clear_attention_workspaces(acl_graph._draft_graph_params)
         cls.clear_attention_workspaces(acl_graph._draft_graph_prefill_params)
@@ -92,36 +98,52 @@ class AclGraphSleepWakeupManager:
     def reset_graph_params(params) -> None:
         if params is None:
             return
+
+        # 遍历 dataclass 所有字段
         for graph_field in fields(params):
             attr_dict = getattr(params, graph_field.name, None)
+            # 只处理值是 MutableMapping
             if not isinstance(attr_dict, MutableMapping):
                 continue
+            # 若 value 是 list（如捕获的 event/handle 列表）则清空为 []
             for num_tokens, value in attr_dict.items():
                 if isinstance(value, list):
                     attr_dict[num_tokens] = []
 
+    # 前三行重置三组全局 params
     @classmethod
     def reset_all_graph_params(cls) -> None:
         cls.reset_graph_params(acl_graph._graph_params)
         cls.reset_graph_params(acl_graph._draft_graph_params)
         cls.reset_graph_params(acl_graph._draft_graph_prefill_params)
+
+        # _acl_graph_wrappers 是模块级弱引用集合，登记所有 ACLGraphWrapper 实例
         for wrapper in list(acl_graph._acl_graph_wrappers):
+            # 清空已捕获的具体图条目（{num_tokens: entry}），使旧图失效
             wrapper.concrete_aclgraph_entries.clear()
+            # 重置首跑标志
             wrapper.first_run_finished = False
 
+    
     @staticmethod
+    # 清理 model_runner.cudagraph_manager
     def reset_model_runner_graph_manager(model_runner: Any) -> None:
         manager = getattr(model_runner, "cudagraph_manager", None)
         if manager is None:
             return
+        # 清空 graphs 字典
         if hasattr(manager, "graphs"):
             manager.graphs.clear()
         if hasattr(manager, "_graphs_captured"):
+            # 把 _graphs_captured 置 False
             manager._graphs_captured = False
 
     def sleep(self) -> None:
+        # 释放 workspace 显存
         self.clear_all_attention_workspaces()
+        # 失效所有图条目
         self.reset_all_graph_params()
+        #  清 runner 侧图管理器
         self.reset_model_runner_graph_manager(self._model_runner_getter())
 
     def wakeup(self, tags: list[str] | None = None) -> None:
@@ -129,6 +151,8 @@ class AclGraphSleepWakeupManager:
             # Level-2 wakeup restores weights before external weight loading;
             # recapture graphs only after KV cache is restored.
             return
+        
+        # 取出 model_runner，在 set_current_vllm_config 上下文中调 capture_model() 全量重捕获
         model_runner = self._model_runner_getter()
         with set_current_vllm_config(self.vllm_config):
             model_runner.capture_model()
