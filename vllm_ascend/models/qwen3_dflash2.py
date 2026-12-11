@@ -24,6 +24,7 @@ from vllm_ascend.models.qwen3_dspark import align_draft_weights
 from vllm_ascend.utils import get_rotation_path
 
 
+# vllm-ascend 对上游 vLLM qwen3_dflash2 草稿模型的 NPU 适配实现
 def _grouped_conv(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
