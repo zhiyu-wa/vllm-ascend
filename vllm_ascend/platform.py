@@ -71,8 +71,15 @@ else:
 
 # Keep Breakable CUDAGraph opt-in on Ascend. Upstream may auto-enable it
 # for selected architectures when the environment variable is absent.
+# 在 Ascend（华为昇腾 NPU）上，这个特性保持默认关闭
+# 上游（vLLM 主线）在环境变量缺失时，可能对某些架构自动启用它
+
+# 如果 key 已存在于环境变量 → 不修改
+# 如果 key 不存在 → 把 default 写进去，并返回 default
+
 value = os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
 logger.info_once(
+    # 默认关闭
     "Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=%s.",
     value,
     scope="process",
