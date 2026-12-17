@@ -155,6 +155,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         return hidden_states, residual
 
 
+# 实际的打分逻辑
 def _score_edges(
     predecessor_table: torch.Tensor,
     successor_table: torch.Tensor,
@@ -164,7 +165,11 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
+    
+    # 用候选 token id 索引后继码本
     successors = successor_table[candidate_ids]
+    
+    # 每个候选边的"前驱"分两类——每个位置的第一个候选的前驱是 anchor token
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -173,9 +178,13 @@ def _score_edges(
         dim=1,
     )
     predecessors = predecessor_table[predecessor_ids]
+    
+    # 返回边分数
     return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
 
 
+# 候选打分器
+# 给定每个位置已有的 top-k 候选 token，它用一个低秩（rank）双线性打分函数给"候选 token 之间的转移边"打分
 @support_torch_compile
 class CandidateSelector(nn.Module):
     def __init__(
@@ -188,9 +197,13 @@ class CandidateSelector(nn.Module):
         prefix: str,
     ) -> None:
         super().__init__()
+        # 保存 top_k
         self.top_k = top_k
+        # 两个码本参数
         self.predecessor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False)
         self.successor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False)
+        
+        # 一个无 bias 的 ReplicatedLinear，把 hidden_size 投影到 rank 维
         self.hidden_projection = ReplicatedLinear(
             hidden_size,
             rank,
@@ -208,14 +221,27 @@ class CandidateSelector(nn.Module):
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
     ) -> torch.Tensor:
+        """
+        hidden_states 形状是 [num_reqs, num_steps, H]（B×L×H），本来可以直接喂给 hidden_projection
+        但 NPU 上 ReplicatedLinear 底层走的是 unquantized_gemm
+        它在 torch.compile（Dynamo）下注册的 fake/meta 函数只支持 2D 输入。如果传 3D tensor，编译期 shape 推导会失败或报错
+        所以代码先 flatten(0, 1) 压成 [B*L, H]
+
+        在 torch.compile 动态形状模式下，hidden_states.shape[0]（B）和 candidate_ids.shape[0]（B）是被独立标记为 dynamic 的符号维度——编译器不知道它们相等，会当成两个不同的符号
+        在编译期显式断言"这两个符号相等"，Dynamo 就会把它们统一成同一个符号，后续广播才能通过
+        """
         # hidden_states is [num_reqs, num_steps, H]. NPU unquantized_gemm's Dynamo
         # fake is 2D-only, so flatten to [tokens, H], project, then restore (B, L).
         # torch._check ties independently marked dynamic batch dims so
         # predecessors [B, L, K, R] can broadcast with projected hidden.
+        # 断言 hidden 与 candidate 的 B、L 维一致
         torch._check(hidden_states.shape[0] == candidate_ids.shape[0])
         torch._check(hidden_states.shape[1] == candidate_ids.shape[1])
+        # hidden_states.flatten(0, 1) 成 [B*L, H] 再投影
         hidden = self.hidden_projection(hidden_states.flatten(0, 1))
+        # view 恢复成 [B, L, R]
         hidden = hidden.view(*hidden_states.shape[:-1], -1)
+        # 调用 _score_edges 返回 [B, L, K, K] 的边分数张量
         return _score_edges(
             self.predecessor_codebook,
             self.successor_codebook,
