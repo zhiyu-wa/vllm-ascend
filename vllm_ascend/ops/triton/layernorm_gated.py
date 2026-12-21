@@ -145,6 +145,9 @@ def layer_norm_fwd_npu(
 
     # Now grid is (num blocks over M, num groups)
     grid = (triton.cdiv(M, BLOCK_M), ngroups)
+    # GDN 输出后的那次 layernorm
+    # Trition 算子
+    # 加载 AOT 产物执行到这个 triton kernel 时，按编号 0 去 kernel 表里取
     _layer_norm_fwd_1pass_kernel_npu[grid](
         x,
         out,

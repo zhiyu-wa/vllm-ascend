@@ -181,11 +181,19 @@ def npugraph_ex_compile(
     cache_dir: str | None = None,
 ) -> tuple[Callable | None, Any | None]:
     # Try npugraph_ex first, fall back to torchair for backward compatibility.
+    
+    # 所有内容全部try
     try:
+        # 尝试导入 npugraph_ex
+        # 导入失败会跳到 except ImportError 走 torchair。
         import npugraph_ex as nge
 
+        # 缓存目录和键都存在才拼出缓存文件路径，否则 None
         cache_path = os.path.join(cache_dir, key) if (cache_dir and key) else None
+        # 关掉 JIT 编译模式
         torch.npu.set_compile_mode(jit_compile=False)
+        
+        # 建编译配置对象
         config = nge.CompilerConfig()
         # _process_kwargs_options exists in both old and new npugraph_ex,
         # but in different modules: new -> compiler_config, old -> npugraphex_config.
@@ -193,16 +201,26 @@ def npugraph_ex_compile(
             from npugraph_ex.configs.compiler_config import _process_kwargs_options
         except ImportError:
             from npugraph_ex.configs.npugraphex_config import _process_kwargs_options
+        
+        # 把选项写进 config
         _configure_backend(
             config, ascend_compilation_config, vllm_config, process_kwargs_options=_process_kwargs_options
         )
-        import npugraph_ex.npu_fx_compiler as nfx
 
+        # 导入编译器内部模块
+        import npugraph_ex.npu_fx_compiler as nfx
+        # 把 _NpuFxCompiler._get_compiled_gm 原方法存下来
         _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
 
+        # 在 npugraph_ex 内部编译时截获 compiled_gm，顺手把 py_code 写进 cache_path
         def patched_get_compiled_gm(self, graph, example_inputs):
+            # 先调原方法拿到编译好的 compiled_gm
             compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
             if cache_path:
+                # 从编译产物里取生成的 Python 源码
+                # npugraph_ex 的编译后，图的可执行 py_code 缓存
+                # 它的内容不是图结构，而是一段 Python 代码
+                # py的代码
                 py_code = compiled_gm.get_code()
                 if py_code:
                     # Triton kernel indices (kernel_side_table) are registered in-process
@@ -211,28 +229,42 @@ def npugraph_ex_compile(
                     # because loading the py_code in a new process will hit an
                     # AssertionError in kernel_side_table.get_kernel().
                     if "triton_kernel_wrapper" in py_code:
+                        # 跳过编译缓存
                         logger.info(
                             "Skipping npugraph_ex cache for graph containing Triton kernels "
                             "(kernel_side_table indices are process-local): %s",
                             cache_path,
                         )
                     else:
+                        # 产物写入磁盘
+                        # 绑死了本次的 cache_path
+                        # 之后任何其他地方（别的子图、别的调用方）触发 npugraph_ex 编译时，都会错误地把产物写到这次的 cache_path，互相覆盖缓存文件
                         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
                         with open(cache_path, "w") as f:
                             f.write(py_code)
                         logger.info("Saved compiled graph to cache: %s", cache_path)
+            # 最后照常返回 compiled_gm
             return compiled_gm
 
+        # 装上补丁
         nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
+        # 然后拿 npugraph_ex 的 dynamo backend
         backend = nge.get_npu_backend(compiler_config=config)
         # torch.compile requires the output of the fx graph to be a tuple
         if not graph_returns_tuple(graph):
             compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
         else:
+            # 接下来调 backend(...) 触发编译时
+            # 内部就会经过补丁方法，顺带落盘
+            # AOT触发报错
             compiled_fn = backend(graph, example_inputs)
+        
+        # 编译完恢复原始方法
+        # 补丁只在本次编译期间生效
         nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         return compiled_fn, (key, cache_path)
     except ImportError:
+        # 没装 npugraph_ex 就走老后端 torchair
         import torchair
 
         torch.npu.set_compile_mode(jit_compile=False)
